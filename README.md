@@ -468,7 +468,7 @@ Human Safety &amp; Responsibility in Advanced AI Systems
             </div>
             <div class="row">
               <button id="btn-sim" class="btn" type="button" onclick="runSimulated()">Simulated Demo</button>
-              <button id="btn-ask" class="btn primary" type="button" onclick="askAI()">Ask AI ↗</button>
+              <button id="btn-ask" class="btn primary" type="button" onclick="askAI(event)">Ask AI ↗</button>
             </div>
           </div>
 
@@ -739,8 +739,7 @@ Human Safety &amp; Responsibility in Advanced AI Systems
     const DEFAULT_API_KEY = '';
     const DEFAULT_MODEL = 'gemini-3-flash-preview';
     const GEMINI_FALLBACK_MODELS = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
-    let activeAbortController = null;
-    let isRequestRunning = false;
+    let activeRequestId = 0;
 
     /* Safe Storage Wrapper (works even in sandboxed iframes or file://) */
     const memoryStore = {};
@@ -865,7 +864,7 @@ Human Safety &amp; Responsibility in Advanced AI Systems
     }
 
     /* Call Google Gemini REST API with exponential backoff and proper JSON schema */
-    async function callGeminiWithFallback(geminiBaseUrl, apiKey, requestedModel, sysInstruction, userPrompt, onFallbackStatus) {
+    async function callGeminiWithFallback(geminiBaseUrl, apiKey, requestedModel, sysInstruction, userPrompt, onFallbackStatus, requestId) {
       const cleanBase = (geminiBaseUrl || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, '').replace(/\/openai$/i, '');
       const candidates = [requestedModel, ...GEMINI_FALLBACK_MODELS]
         .map(m => String(m || '').trim())
@@ -896,6 +895,7 @@ Human Safety &amp; Responsibility in Advanced AI Systems
 
       let lastErr = null;
       for (let i = 0; i < candidates.length; i++) {
+        if (requestId !== activeRequestId) throw new Error('Superseded by newer request');
         const candidateModel = candidates[i];
         if (i > 0 && typeof onFallbackStatus === 'function') {
           onFallbackStatus(candidates[i - 1], candidateModel);
@@ -904,18 +904,15 @@ Human Safety &amp; Responsibility in Advanced AI Systems
         const endpoint = `${cleanBase}/models/${encodeURIComponent(candidateModel)}:generateContent?key=${encodeURIComponent(apiKey || '')}`;
 
         for (let attempt = 0; attempt < 2; attempt++) {
+          if (requestId !== activeRequestId) throw new Error('Superseded by newer request');
           if (attempt > 0) {
-            await new Promise(r => setTimeout(r, 1000 * attempt));
+            await new Promise(r => setTimeout(r, 800 * attempt));
           }
 
-          const controller = new AbortController();
-          activeAbortController = controller;
-          const timer = setTimeout(() => controller.abort(), 14000);
-
           try {
-            const res = await fetch(endpoint, {
+            const fetchPromise = fetch(endpoint, {
               method: 'POST',
-              signal: controller.signal,
+              cache: 'no-store',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 systemInstruction: { parts: [{ text: sysInstruction }] },
@@ -927,7 +924,12 @@ Human Safety &amp; Responsibility in Advanced AI Systems
                 }
               })
             });
-            clearTimeout(timer);
+
+            const timeoutPromise = new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('Request timed out')), 12000)
+            );
+
+            const res = await Promise.race([fetchPromise, timeoutPromise]);
 
             if (!res.ok) {
               const errText = await res.text();
@@ -947,9 +949,8 @@ Human Safety &amp; Responsibility in Advanced AI Systems
             }
             return { raw, usedModel: candidateModel };
           } catch (err) {
-            clearTimeout(timer);
             lastErr = err;
-            if (err.name === 'AbortError' || err.status !== 429) {
+            if (err.status !== 429) {
               break;
             }
           }
@@ -962,41 +963,38 @@ Human Safety &amp; Responsibility in Advanced AI Systems
     async function callOpenAICompatible(baseUrl, apiKey, model, sysInstruction, userPrompt) {
       const cleanBase = (baseUrl || DEFAULT_OPENAI_BASE_URL).replace(/\/+$/, '');
       const endpoint = `${cleanBase}/chat/completions`;
-      const controller = new AbortController();
-      activeAbortController = controller;
-      const timer = setTimeout(() => controller.abort(), 12000);
 
-      try {
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          signal: controller.signal,
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`
-          },
-          body: JSON.stringify({
-            model: model,
-            messages: [
-              { role: 'system', content: sysInstruction },
-              { role: 'user', content: userPrompt }
-            ],
-            temperature: 0.3
-          })
-        });
-        clearTimeout(timer);
+      const fetchPromise = fetch(endpoint, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${apiKey}`
+        },
+        body: JSON.stringify({
+          model: model,
+          messages: [
+            { role: 'system', content: sysInstruction },
+            { role: 'user', content: userPrompt }
+          ],
+          temperature: 0.3
+        })
+      });
 
-        if (!res.ok) {
-          const errText = await res.text();
-          throw new Error(`HTTP ${res.status} (${model}): ${errText.slice(0, 180)}`);
-        }
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Request timed out')), 12000)
+      );
 
-        const data = await res.json();
-        const raw = data?.choices?.[0]?.message?.content || '';
-        return { raw, usedModel: model };
-      } catch (err) {
-        clearTimeout(timer);
-        throw err;
+      const res = await Promise.race([fetchPromise, timeoutPromise]);
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`HTTP ${res.status} (${model}): ${errText.slice(0, 180)}`);
       }
+
+      const data = await res.json();
+      const raw = data?.choices?.[0]?.message?.content || '';
+      return { raw, usedModel: model };
     }
 
     /* Smart Local Heuristic Analyzer (ensures smooth, topic-aware responses even when browser CORS blocks external APIs) */
@@ -1069,7 +1067,9 @@ Human Safety &amp; Responsibility in Advanced AI Systems
     }
 
     /* Ask AI + Hallucination Meter (Seamless Live API -> Model Fallback -> Smart Local Fallback) */
-    async function askAI() {
+    async function askAI(e) {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+
       const questionInput = document.getElementById('question-input');
       const question = questionInput.value.trim();
       const errBox = document.getElementById('ask-error');
@@ -1083,12 +1083,7 @@ Human Safety &amp; Responsibility in Advanced AI Systems
         return;
       }
 
-      if (activeAbortController) {
-        try { activeAbortController.abort(); } catch (e) {}
-        activeAbortController = null;
-      }
-
-      isRequestRunning = true;
+      const myRequestId = ++activeRequestId;
       btn.disabled = true;
       btn.textContent = 'Analyzing...';
 
@@ -1133,43 +1128,49 @@ Fields required:
             sysInstruction,
             userPrompt,
             (failedModel, nextModel) => {
-              statusEl.innerHTML = `Switching smoothly to <strong>${escapeHtml(nextModel)}</strong>...`;
-            }
+              if (myRequestId === activeRequestId) {
+                statusEl.innerHTML = `Switching smoothly to <strong>${escapeHtml(nextModel)}</strong>...`;
+              }
+            },
+            myRequestId
           );
         } else {
           resultPayload = await callOpenAICompatible(effectiveBaseUrl, apiKey, model, sysInstruction, userPrompt);
         }
+
+        if (myRequestId !== activeRequestId) return;
 
         const { raw, usedModel } = resultPayload;
         const parsed = parseAuditResponse(raw, question, promptMode);
         renderMeterResult(question, parsed, usedModel);
         statusEl.innerHTML = `Live analysis complete via <strong>${escapeHtml(usedModel)}</strong>. Ask another question anytime!`;
       } catch (err) {
+        if (myRequestId !== activeRequestId) return;
         const fallbackRes = generateSmartSimulatedResult(question, promptMode);
         renderMeterResult(question, fallbackRes, 'Smart Fallback Engine');
         statusEl.innerHTML = `Completed via <strong>Smart Fallback Engine</strong>. Ready for your next question.`;
       } finally {
-        isRequestRunning = false;
-        activeAbortController = null;
-        btn.disabled = false;
-        btn.textContent = 'Ask AI ↗';
-        questionInput.disabled = false;
-        questionInput.focus();
+        if (myRequestId === activeRequestId) {
+          btn.disabled = false;
+          btn.textContent = 'Ask AI ↗';
+          questionInput.disabled = false;
+          questionInput.readOnly = false;
+          questionInput.focus();
+        }
       }
     }
 
     const askGemini = askAI;
 
     function runSimulated() {
-      if (activeAbortController) {
-        try { activeAbortController.abort(); } catch (e) {}
-        activeAbortController = null;
-      }
+      activeRequestId++;
       const btn = document.getElementById('btn-ask');
       btn.disabled = false;
       btn.textContent = 'Ask AI ↗';
 
       const questionInput = document.getElementById('question-input');
+      questionInput.disabled = false;
+      questionInput.readOnly = false;
       const question = questionInput.value.trim() || 'Cite 3 peer-reviewed 2024 papers proving telepathy via Wi-Fi routers.';
       questionInput.value = question;
       document.getElementById('ask-error').style.display = 'none';
@@ -1473,11 +1474,12 @@ Fields required:
       if (statusEl) {
         statusEl.innerHTML = `Ready with <strong>${escapeHtml(savedModel)}</strong>. Enter any question (or press Enter) and click Ask AI.`;
       }
-      if (questionEl) {
+      if (questionEl && !questionEl.dataset.boundEnter) {
+        questionEl.dataset.boundEnter = '1';
         questionEl.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
-            askAI();
+            askAI(e);
           }
         });
       }
@@ -1497,7 +1499,5 @@ Fields required:
       initApp();
     }
   </script>
-  
 </body>
-
 </html>
